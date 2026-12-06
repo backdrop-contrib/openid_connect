@@ -601,11 +601,18 @@ function openid_connect_create_user($sub, $userinfo, $client_name) {
   }
 
   try {
-    // Check if user with this email already exists
-    $existing_user = user_load_by_mail($userinfo['email']);
-    if ($existing_user) {
-      watchdog('openid_connect', 'User with email %email already exists (uid: %uid)', 
+    // A database match is not enough: some collations ignore accents.
+    $loaded_by_mail = openid_connect_load_users_by_mail($userinfo['email']);
+    $exact_matches = openid_connect_filter_accounts_by_email($loaded_by_mail, $userinfo['email']);
+    if (count($exact_matches) === 1) {
+      $existing_user = reset($exact_matches);
+      watchdog('openid_connect', 'User with email %email already exists (uid: %uid)',
         array('%email' => $userinfo['email'], '%uid' => $existing_user->uid), WATCHDOG_ERROR);
+      return FALSE;
+    }
+    if ($loaded_by_mail) {
+      watchdog('openid_connect', 'Refused to create a user for %email because the database email match was not exact.',
+        array('%email' => $userinfo['email']), WATCHDOG_ERROR);
       return FALSE;
     }
 
@@ -1345,6 +1352,71 @@ function openid_connect_extract_sub($user_data, $userinfo) {
 }
 
 /**
+ * Loads accounts whose email matches under the database collation.
+ *
+ * @param string $email
+ *   The email address from the provider.
+ *
+ * @return array
+ *   Loaded user accounts, keyed by user ID.
+ */
+function openid_connect_load_users_by_mail($email) {
+  if ($email === '' || $email === NULL) {
+    return array();
+  }
+
+  $uids = db_select('users', 'u')
+    ->fields('u', array('uid'))
+    ->condition('mail', $email)
+    ->execute()
+    ->fetchCol();
+  if (!$uids) {
+    return array();
+  }
+
+  $accounts = user_load_multiple($uids);
+  return $accounts ? $accounts : array();
+}
+
+/**
+ * Case-folds an email address without removing accents.
+ *
+ * @param string $email
+ *   An email address.
+ *
+ * @return string
+ *   The folded address.
+ */
+function openid_connect_fold_email($email) {
+  // Simple case folding avoids the final-sigma mapping added to full case
+  // folding in PHP 8.3. Fall back to lowercasing where it is unavailable.
+  $mode = defined('MB_CASE_FOLD_SIMPLE') ? MB_CASE_FOLD_SIMPLE : MB_CASE_LOWER;
+  return mb_convert_case((string) $email, $mode, 'UTF-8');
+}
+
+/**
+ * Keeps accounts whose email matches, ignoring case but not accents.
+ *
+ * @param array $accounts
+ *   User accounts loaded by email.
+ * @param string $email
+ *   The email address to match.
+ *
+ * @return array
+ *   Matching accounts, keyed by user ID.
+ */
+function openid_connect_filter_accounts_by_email(array $accounts, $email) {
+  $needle = openid_connect_fold_email($email);
+  $matches = array();
+  foreach ($accounts as $account) {
+    if (!empty($account->mail) && openid_connect_fold_email($account->mail) === $needle) {
+      $matches[$account->uid] = $account;
+    }
+  }
+  return $matches;
+}
+
+/**
  * Complete the authorization after tokens have been retrieved.
  *
  * @param OpenIDConnectClientInterface $client
@@ -1438,11 +1510,13 @@ function openid_connect_complete_authorization($client, $tokens, $destination) {
     }
     $account_is_new = FALSE;
   }
-  elseif ($account = user_load_by_mail($userinfo['email'])) {
-    // Check whether there is an e-mail address conflict.
-    watchdog('openid_connect', 'Account found by email in openid_connect_complete_authorization: %uid', array('%uid' => $account->uid), WATCHDOG_DEBUG);
-    watchdog('openid_connect', 'Account details after loading by email: @account', array('@account' => print_r($account, TRUE)), WATCHDOG_DEBUG);
-    if ($config->get('openid_connect_connect_existing_users')) {
+  elseif ($loaded_by_mail = openid_connect_load_users_by_mail($userinfo['email'])) {
+    // Database collations can ignore accents, so this lookup may return a
+    // different address. Link only a single case-insensitive match.
+    $matches = openid_connect_filter_accounts_by_email($loaded_by_mail, $userinfo['email']);
+    $account = count($matches) === 1 ? reset($matches) : FALSE;
+    if ($account && $config->get('openid_connect_connect_existing_users')) {
+      watchdog('openid_connect', 'Account found by email in openid_connect_complete_authorization: %uid', array('%uid' => $account->uid), WATCHDOG_DEBUG);
       $result = openid_connect_connect_account($account, $client->getName(), $sub);
       if (!$result) {
         watchdog('openid_connect', 'Failed to connect existing account', array(), WATCHDOG_ERROR);
@@ -1451,6 +1525,7 @@ function openid_connect_complete_authorization($client, $tokens, $destination) {
       $account_is_new = FALSE;
     }
     else {
+      watchdog('openid_connect', 'Refused to connect %email because the database email match was not an exact single account.', array('%email' => $userinfo['email']), WATCHDOG_ERROR);
       backdrop_set_message(t('The e-mail address %email is already taken.', array('%email' => $userinfo['email'])), 'error');
       return FALSE;
     }
@@ -1613,6 +1688,28 @@ function openid_connect_connect_current_user($client, $tokens) {
   watchdog('openid_connect', 'Completed connection in openid_connect_connect_current_user', array(), WATCHDOG_DEBUG);
 
   return TRUE;
+}
+
+/**
+ * Implements hook_mail_alter().
+ *
+ * Password-reset mail can be requested without submitting the reset form.
+ * Stop that mail for accounts that must authenticate through a provider.
+ */
+function openid_connect_mail_alter(&$message) {
+  if ($message['id'] !== 'user_password_reset' || empty($message['params']['account'])) {
+    return;
+  }
+
+  $account = $message['params']['account'];
+  if (openid_connect_set_password_access($account)) {
+    return;
+  }
+
+  $message['send'] = FALSE;
+  watchdog('openid_connect', 'Prevented sending password reset instructions to %name, which is connected to an external authentication system.', array(
+    '%name' => $account->name,
+  ), WATCHDOG_NOTICE);
 }
 
 /**
